@@ -1,0 +1,12 @@
+.jj
+.git
+.venv
+.env
+data
+secrets
+config.local.yaml
+tests
+dist
+__pycache__
+.pytest_cache
+.ruff_cache

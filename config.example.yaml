@@ -1,0 +1,55 @@
+# Synthetic example. Your household configuration belongs in the deployment repository.
+schedule:
+  cron: "0 9 * * 0"
+  timezone: UTC
+  catch_up: false
+  catch_up_max_hours: 24
+planning:
+  week_offset: 1
+  week_starts_on: monday
+  meals:
+    dinner:
+      days: [monday, tuesday, wednesday, thursday]
+      servings: 2
+      max_total_minutes: 30
+      overrides:
+        thursday:
+          max_total_minutes: 20
+household:
+  adults: 2
+requirements:
+  excluded_ingredients: []
+  ingredient_aliases: {}
+  ambiguous_ingredients: [seafood, fish sauce, curry paste, surimi, dashi, bouillon]
+  excluded_recipe_ids: []
+  preferences: [easy, mild]
+  disliked_ingredients: []
+  preferred_cuisines: []
+  avoid_repeats_days: 21
+  history_sources: [calendar, last_made]
+  new_recipes_per_week: 1
+shopping:
+  enabled: true
+  separate_list_per_week: true
+  list_name: Meals
+  subtract_pantry: false
+mealie:
+  url: http://mealie:9000
+  token_env: MEALIE_API_TOKEN
+  # token_file: /run/secrets/mealie_token
+model:
+  url: https://api.openai.com/v1
+  model: gpt-6.2-sol
+  token_env: OPENAI_API_KEY
+  # token_file: /run/secrets/openai_key
+  max_calls: 16
+  max_output_tokens: 8000
+  max_input_chars: 250000
+runtime:
+  state_dir: /data
+  log_level: INFO
+  request_timeout_seconds: 90
+  execution_timeout_seconds: 1800
+  read_retries: 2
+  max_candidates: 150
+  max_discovery_urls: 12

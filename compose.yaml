@@ -1,0 +1,21 @@
+services:
+  planner:
+    build: .
+    image: mealie-planner:0.1.0
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./config.local.yaml:/config/planner.yaml:ro
+      - ./data:/data
+    environment:
+      MEALIE_API_TOKEN: ${MEALIE_API_TOKEN:?Set MEALIE_API_TOKEN}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY}
+    tmpfs: [/tmp]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
