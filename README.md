@@ -35,6 +35,9 @@ validation. Examples are synthetic; keep your real configuration in your deploym
   A Sunday run with Monday week start and offset 1 plans the immediately following Monday.
 - `planning.meals`: any combination of Mealie meal types; each has weekdays, servings, time limit,
   and optional weekday overrides. Existing range/week entries also occupy their covered slots.
+  Weekdays accept lowercase full names or three-letter abbreviations (`mon`, `tue`, `wed`, `thu`,
+  `fri`, `sat`, `sun`) in `days`, `week_starts_on`, and override keys. Forms can be mixed;
+  duplicate weekdays, including aliases such as `wed` and `wednesday`, are rejected.
 - `requirements`: exclusions, ingredient aliases, ambiguous compounds, banned recipe IDs,
   preferences, dislikes, cuisines, history sources/lookback, and desired new recipe count.
 - `model`: endpoint, model identifier, credential reference, request and token limits.

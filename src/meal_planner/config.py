@@ -8,10 +8,17 @@ from zoneinfo import ZoneInfo
 
 import yaml
 from croniter import croniter
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 MEALS = {"breakfast", "lunch", "dinner", "side", "dessert", "snack", "drink"}
+
+
+def weekday(value: str) -> str:
+    for day in DAYS:
+        if value in (day, day[:3]):
+            return day
+    raise ValueError("weekday must be a lowercase full name or three-letter abbreviation")
 
 
 class Strict(BaseModel):
@@ -44,10 +51,26 @@ class Meal(Strict):
     max_total_minutes: int = Field(gt=0)
     overrides: dict[str, Override] = Field(default_factory=dict)
 
+    @field_validator("days")
+    @classmethod
+    def normalize_days(cls, values):
+        return [weekday(value) for value in values]
+
+    @field_validator("overrides")
+    @classmethod
+    def normalize_overrides(cls, values):
+        result = {}
+        for key, override in values.items():
+            day = weekday(key)
+            if day in result:
+                raise ValueError("overrides must contain unique weekdays")
+            result[day] = override
+        return result
+
     @model_validator(mode="after")
     def valid(self):
         if len(set(self.days)) != len(self.days) or set(self.days) - set(DAYS):
-            raise ValueError("days must contain unique lowercase weekday names")
+            raise ValueError("days must contain unique weekdays")
         if set(self.overrides) - set(self.days):
             raise ValueError("overrides must refer to configured meal days")
         return self
@@ -57,6 +80,11 @@ class Planning(Strict):
     week_offset: int = Field(default=1, ge=0, le=52)
     week_starts_on: str = "monday"
     meals: dict[str, Meal]
+
+    @field_validator("week_starts_on")
+    @classmethod
+    def normalize_week_start(cls, value):
+        return weekday(value)
 
     @model_validator(mode="after")
     def valid(self):

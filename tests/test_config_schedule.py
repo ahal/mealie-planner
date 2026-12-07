@@ -4,7 +4,7 @@ import pytest
 from conftest import REFERENCE
 from pydantic import ValidationError
 
-from meal_planner.config import Override, Schedule, Settings, slots_for
+from meal_planner.config import DAYS, Override, Schedule, Settings, slots_for
 from meal_planner.scheduler import due
 
 
@@ -17,6 +17,54 @@ def test_week_offsets_and_overrides(settings):
     raw = settings.model_dump()
     raw["planning"]["meals"]["dinner"]["overrides"]["monday"] = {"bad": True}
     # Revalidate configuration rather than allowing malformed overrides into execution.
+    with pytest.raises(ValidationError):
+        Settings.model_validate(raw)
+
+
+@pytest.mark.parametrize("day", DAYS)
+def test_weekday_abbreviations(settings, day):
+    raw = settings.model_dump()
+    raw["planning"]["week_starts_on"] = day[:3]
+    raw["planning"]["meals"]["dinner"]["days"] = [day[:3]]
+    raw["planning"]["meals"]["dinner"]["overrides"] = {day[:3]: {"servings": 6}}
+    parsed = Settings.model_validate(raw)
+    assert parsed.planning.week_starts_on == day
+    assert parsed.planning.meals["dinner"].days == [day]
+    assert set(parsed.planning.meals["dinner"].overrides) == {day}
+    assert slots_for(parsed, REFERENCE)[0].servings == 6
+
+
+def test_mixed_weekday_forms_schedule_correct_dates(settings):
+    raw = settings.model_dump()
+    raw["planning"]["meals"]["dinner"].update(
+        days=["wed", "thursday", "sat", "sun"], overrides={"wednesday": {"servings": 6}}
+    )
+    slots = slots_for(Settings.model_validate(raw), REFERENCE)
+    assert [slot.date.day for slot in slots] == [9, 10, 12, 13]
+    assert slots[0].servings == 6
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"days": ["wed", "wednesday"]},
+        {"days": ["wed"], "overrides": {"wed": {}, "wednesday": {}}},
+        {"days": ["wed"], "overrides": {"thu": {}}},
+        {"days": ["weds"]},
+        {"days": ["Wednesday"]},
+        {"days": ["wed"], "overrides": {"noday": {}}},
+    ],
+)
+def test_invalid_or_duplicate_weekdays_rejected(settings, changes):
+    raw = settings.model_dump()
+    raw["planning"]["meals"]["dinner"].update(changes)
+    with pytest.raises(ValidationError):
+        Settings.model_validate(raw)
+
+
+def test_invalid_week_start_rejected(settings):
+    raw = settings.model_dump()
+    raw["planning"]["week_starts_on"] = "weds"
     with pytest.raises(ValidationError):
         Settings.model_validate(raw)
 
