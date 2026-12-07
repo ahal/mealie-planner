@@ -111,6 +111,7 @@ def test_source_extracts_real_recipe():
         "totalTime": "PT25M",
         "image": "/beans.jpg",
         "recipeIngredient": ["2 cans beans"],
+        "recipeCategory": "Breakfast & Brunch",
         "recipeInstructions": [{"@type": "HowToSection", "itemListElement": [{"text": "Heat beans"}]}],
     }
     html = '<script type="application/ld+json">' + json.dumps({"@graph": [source]}) + "</script>"
@@ -118,5 +119,6 @@ def test_source_extracts_real_recipe():
     assert recipe.servings == 4 and recipe.total_minutes == 25
     assert recipe.image == "https://example.com/beans.jpg"
     assert recipe.instructions == ["Heat beans"]
+    assert recipe.categories == ["Breakfast & Brunch"]
     with pytest.raises(ValueError):
         source_recipe("https://example.com/beans", "<html>No structured recipe</html>")

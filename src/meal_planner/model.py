@@ -139,6 +139,7 @@ class Model:
                         {
                             "key": r.key,
                             "name": r.name,
+                            "categories": r.categories,
                             "ingredients": r.ingredient_texts(),
                             "instructions": r.instructions,
                             "total_minutes": r.total_minutes,
@@ -185,6 +186,7 @@ class Model:
             "Fill every provided slot exactly once using only the eligible recipe keys. Respect the per-slot "
             "time limit and avoid duplicate dish families, recent dishes and near-duplicate recipes. "
             "Use exactly required_new new recipes (key starts url:); use saved recipes for remaining slots. "
+            "Never put recipes categorized as breakfast or brunch in dinner slots. "
             "Rank by household preferences, disliked ingredients and preferred cuisines. Return no extra slots.",
             {
                 "slots": [s.model_dump(mode="json") | {"slot": s.key} for s in slots],
@@ -197,6 +199,7 @@ class Model:
                         "key": r.key,
                         "name": r.name,
                         "total_minutes": r.total_minutes,
+                        "categories": r.categories,
                         "dish_family": families[r.key],
                         "ingredients": r.ingredient_texts(),
                     }

@@ -94,6 +94,9 @@ def source_recipe(url: str, html: str) -> Recipe:
     ingredients = data.get("recipeIngredient") or []
     if not ingredients or not all(isinstance(i, str) and i.strip() for i in ingredients):
         raise ValueError("missing source ingredients")
+    categories = data.get("recipeCategory") or []
+    if isinstance(categories, str):
+        categories = [categories]
     return Recipe(
         key="url:" + url,
         name=BeautifulSoup(data["name"], "html.parser").get_text(),
@@ -103,5 +106,6 @@ def source_recipe(url: str, html: str) -> Recipe:
         total_minutes=minutes(data.get("totalTime")) or 0,
         ingredients=[{"note": BeautifulSoup(i, "html.parser").get_text()} for i in ingredients],
         instructions=instructions(data.get("recipeInstructions")),
+        categories=categories,
         schema_data=data,
     )

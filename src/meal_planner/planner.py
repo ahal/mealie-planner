@@ -7,7 +7,15 @@ from pydantic import ValidationError
 
 from .api import identity
 from .config import Settings, Slot, slots_for
-from .recipes import Recipe, exclusion_reason, from_mealie, near_duplicate, normalized, shopping_lines
+from .recipes import (
+    Recipe,
+    exclusion_reason,
+    from_mealie,
+    near_duplicate,
+    normalized,
+    shopping_lines,
+    suitable_for_meal,
+)
 from .sources import fetch_public, source_recipe
 
 log = logging.getLogger(__name__)
@@ -39,6 +47,8 @@ def validate_choices(proposal, slots, recipes, families, required_new):
             raise ValueError("proposal selected an unknown or excluded recipe")
         recipe = lookup[choice.recipe_key]
         slot = next(s for s in slots if s.key == choice.slot)
+        if not suitable_for_meal(recipe, slot.meal_type):
+            raise ValueError("recipe category is unsuitable for slot meal type")
         family = normalized(families[recipe.key])
         if recipe.total_minutes > slot.max_total_minutes:
             raise ValueError("proposal exceeded slot cooking-time limit")
@@ -112,6 +122,7 @@ class Planner:
                     recipe.key in history_ids
                     or exclusion_reason(recipe, settings.requirements)
                     or recipe.total_minutes > max(s.max_total_minutes for s in open_slots)
+                    or not any(suitable_for_meal(recipe, s.meal_type) for s in open_slots)
                 ):
                     continue
                 if (
@@ -148,6 +159,7 @@ class Planner:
                             )
                             if (
                                 not exclusion_reason(recipe, settings.requirements)
+                                and any(suitable_for_meal(recipe, s.meal_type) for s in open_slots)
                                 and recipe.total_minutes <= max(s.max_total_minutes for s in open_slots)
                                 and not any(near_duplicate(recipe.name, n) for n in history_names)
                                 and not any(
@@ -197,6 +209,7 @@ class Planner:
                     selected[slot.key] = recipe
                 if (
                     exclusion_reason(recipe, settings.requirements)
+                    or not suitable_for_meal(recipe, slot.meal_type)
                     or recipe.total_minutes > slot.max_total_minutes
                     or recipe.key in history_ids
                     or any(near_duplicate(recipe.name, n) for n in history_names)
@@ -245,8 +258,10 @@ class Planner:
             recipe = selected[slot.key]
             if recipe.is_new:
                 recipe = self.mealie.import_recipe(recipe)
-                if exclusion_reason(recipe, settings.requirements):
-                    raise ValueError("imported recipe failed ingredient validation")
+                if exclusion_reason(recipe, settings.requirements) or not suitable_for_meal(
+                    recipe, slot.meal_type
+                ):
+                    raise ValueError("imported recipe failed ingredient or meal-type validation")
             self.mealie.save_meal(slot, recipe, "meal-planner:" + run_id + ":" + slot.key)
 
         actual = occupied(self.mealie.plans(start, end), slots)

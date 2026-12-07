@@ -101,6 +101,7 @@ class Recipe(Strict):
     total_minutes: float = Field(gt=0)
     ingredients: list[dict]
     instructions: list[str]
+    categories: list[str] = Field(default_factory=list)
     last_made: date | None = None
     schema_data: dict | None = None
 
@@ -147,8 +148,19 @@ def from_mealie(raw: dict) -> Recipe:
         total_minutes=total or 0,
         ingredients=raw.get("recipeIngredient") or [],
         instructions=[i["text"] for i in raw.get("recipeInstructions", []) if i.get("text")],
+        categories=[c["name"] for c in raw.get("recipeCategory") or [] if c.get("name")],
         last_made=date.fromisoformat(made[:10]) if made else None,
     )
+
+
+def suitable_for_meal(recipe: Recipe, meal_type: str) -> bool:
+    if meal_type == "dinner":
+        return not any(
+            contains(category, term)
+            for category in recipe.categories
+            for term in ("breakfast", "brunch")
+        )
+    return True
 
 
 def exclusion_reason(recipe: Recipe, requirements: Requirements) -> str | None:
