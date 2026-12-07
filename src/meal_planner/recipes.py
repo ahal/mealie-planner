@@ -6,6 +6,7 @@ import unicodedata
 from datetime import date
 from decimal import Decimal
 from difflib import SequenceMatcher
+from fractions import Fraction
 
 from pydantic import Field
 
@@ -172,12 +173,65 @@ def exclusion_reason(recipe: Recipe, requirements: Requirements) -> str | None:
     return None
 
 
+_NUMBER = r"(?:\d+\s+\d+/\d+|\d+/\d+|\d+(?:\.\d+)?)"
+_AMOUNT = re.compile(
+    rf"^(?P<low>{_NUMBER})(?:\s*(?:to|[-–—])\s*(?P<high>{_NUMBER}))?\s+(?P<text>.+)$"
+)
+_UNITS = {
+    "tablespoon": "tbsp", "tablespoons": "tbsp", "tbsp": "tbsp", "tbsps": "tbsp",
+    "teaspoon": "tsp", "teaspoons": "tsp", "tsp": "tsp", "tsps": "tsp",
+    "cup": "cups", "cups": "cups", "ounce": "oz", "ounces": "oz", "oz": "oz",
+    "pound": "lb", "pounds": "lb", "lb": "lb", "lbs": "lb",
+}
+
+
+def _fraction(text: str) -> Fraction:
+    return sum((Fraction(part) for part in text.split()), Fraction())
+
+
+def _amount_text(amount: Fraction) -> str:
+    if amount.denominator == 1:
+        return str(amount.numerator)
+    if amount.denominator <= 16:
+        whole, remainder = divmod(amount.numerator, amount.denominator)
+        return f"{whole} {remainder}/{amount.denominator}" if whole else str(amount)
+    return f"{float(amount):.3f}".rstrip("0").rstrip(".")
+
+
+def _text_ingredient(text: str, scale: Fraction) -> tuple[Fraction | None, str]:
+    # NFKC alone turns 1½ into 11/2. Separate vulgar fractions first.
+    expanded = "".join(
+        " " + unicodedata.normalize("NFKC", c) if "VULGAR FRACTION" in unicodedata.name(c, "") else c
+        for c in text
+    ).replace("⁄", "/")
+    expanded = " ".join(expanded.split())
+    match = _AMOUNT.fullmatch(expanded)
+    if not match:
+        # Ingredients without an amount (e.g. salt to taste) need no scaling.
+        if re.match(r"\d", expanded) and scale != 1:
+            return None, f"{text} (review quantity: ×{_amount_text(scale)})"
+        return None, text
+    try:
+        low = _fraction(match["low"]) * scale
+        high = _fraction(match["high"]) * scale if match["high"] else None
+    except (ValueError, ZeroDivisionError):
+        return None, f"{text} (review quantity: ×{_amount_text(scale)})"
+    rest = match["text"]
+    unit, separator, food = rest.partition(" ")
+    if unit.lower().rstrip(".") in _UNITS:
+        rest = _UNITS[unit.lower().rstrip(".")] + separator + food
+    if high is not None:
+        return None, f"{_amount_text(low)}–{_amount_text(high)} {rest}"
+    return low, rest
+
+
 def shopping_lines(meals: list[tuple[Recipe, float]]) -> list[dict]:
-    """Aggregate only exact Mealie food/unit identities; never infer unit conversions."""
+    """Scale text quantities; merge exact food/unit IDs or matching text, without conversions."""
     totals: dict[tuple, dict] = {}
-    unresolved = []
+    text_totals: dict[tuple, dict] = {}
     for recipe, servings in meals:
         scale = Decimal(str(servings)) / Decimal(str(recipe.servings))
+        text_scale = (Fraction(str(servings)) / Fraction(str(recipe.servings))).limit_denominator(1000000)
         for index, ingredient in enumerate(recipe.ingredients):
             food, unit = ingredient.get("food") or {}, ingredient.get("unit") or {}
             qty = ingredient.get("quantity")
@@ -195,13 +249,15 @@ def shopping_lines(meals: list[tuple[Recipe, float]]) -> list[dict]:
                 totals[key]["quantity"] += Decimal(str(qty)) * scale
             else:
                 text = recipe.ingredient_texts()[index]
-                unresolved.append(
-                    {
-                        "quantity": 1,
-                        "note": f"REVIEW: {text} — {recipe.name}; "
-                        f"multiply source quantities by {scale.normalize()} for {servings:g} servings",
-                    }
-                )
+                quantity, note = _text_ingredient(text, text_scale)
+                # Keep punctuation and preparation details distinct. Do not guess food identities.
+                key = (note.casefold(), quantity is None)
+                if quantity is None and re.match(r"\d", note):
+                    key += (len(text_totals),)
+                if key not in text_totals:
+                    text_totals[key] = {"quantity": Fraction(), "note": note}
+                if quantity is not None:
+                    text_totals[key]["quantity"] += quantity
     return [
         dict(v, quantity=float(v["quantity"])) for _, v in sorted(totals.items(), key=lambda x: str(x[0]))
-    ] + unresolved
+    ] + [dict(v, quantity=float(v["quantity"])) for v in text_totals.values()]

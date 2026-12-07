@@ -56,8 +56,11 @@ Continue checking actual products when cooking.
 Only published recipes with complete structured Recipe data, clear serving counts, explicit
 total time and a photo are eligible for discovery. Sources without that data are skipped.
 New recipes use URL import with structured-data fallback, photo upload fallback, and readback
-verification of source, content, timings and servings. Imported ingredients remain text unless
-Mealie parses them; the shopping list flags those lines for review with an explicit multiplier.
+verification of source, content, timings and servings. Shopping lists scale leading ingredient
+quantities, including fractions and ranges, even when imported ingredients remain text. Matching
+text ingredients and common unit spellings are combined; different units and preparation notes
+stay separate. Ingredients without quantities (such as salt to taste) have no dummy quantity.
+Ambiguous numeric text keeps a short quantity-review note when scaling is needed.
 
 ## Recovery and manual edits
 

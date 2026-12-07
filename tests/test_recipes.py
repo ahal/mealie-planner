@@ -43,11 +43,59 @@ def test_groceries_scaled_and_exact_units(recipe):
     assert len(shopping_lines([(recipe, 4), (other, 4)])) == 2
 
 
-def test_unparsed_line_has_multiplier(recipe):
+def test_text_quantity_is_scaled(recipe):
     recipe.ingredients = [{"note": "1 can beans"}]
     line = shopping_lines([(recipe, 4)])[0]
-    assert "REVIEW" in line["note"]
-    assert "by 2" in line["note"]
+    assert line == {"quantity": 2, "note": "can beans"}
+
+
+@pytest.mark.parametrize(
+    "text, quantity, note",
+    [
+        ("12 eggs", 8, "eggs"),
+        ("1 1/2 cups shredded cheddar cheese", 1, "cups shredded cheddar cheese"),
+        ("1½ cups shredded cheddar cheese", 1, "cups shredded cheddar cheese"),
+        ("¾ cup water", 0.5, "cups water"),
+        ("1/4 cup water", 1 / 6, "cups water"),
+        ("1 to 2 cups salsa", 0, "2/3–1 1/3 cups salsa"),
+        ("2–3 tablespoons oil", 0, "1 1/3–2 tbsp oil"),
+        ("4 (6-ounce) cod fillets", 8 / 3, "(6-ounce) cod fillets"),
+        ("salt and black pepper (to taste)", 0, "salt and black pepper (to taste)"),
+        ("Pasta or Italian rolls, for serving (optional)", 0,
+         "Pasta or Italian rolls, for serving (optional)"),
+    ],
+)
+def test_text_groceries_scaled_to_four_of_six_servings(recipe, text, quantity, note):
+    recipe.servings = 6
+    recipe.ingredients = [{"note": text}]
+    assert shopping_lines([(recipe, 4)])[0] == {"quantity": quantity, "note": note}
+
+
+def test_text_groceries_merge_matching_units_but_preserve_preparation(recipe):
+    recipe.ingredients = [
+        {"note": "2 tablespoons extra-virgin olive oil"},
+        {"note": "1 tbsp extra-virgin olive oil"},
+        {"note": "1 cup extra-virgin olive oil"},
+        {"note": "1 tbsp extra-virgin olive oil, divided"},
+    ]
+    assert shopping_lines([(recipe, 2), (recipe, 2)]) == [
+        {"quantity": 6, "note": "tbsp extra-virgin olive oil"},
+        {"quantity": 2, "note": "cups extra-virgin olive oil"},
+        {"quantity": 2, "note": "tbsp extra-virgin olive oil, divided"},
+    ]
+
+
+def test_text_ranges_are_not_silently_deduplicated(recipe):
+    recipe.ingredients = [{"note": "1 to 2 cups salsa"}]
+    assert len(shopping_lines([(recipe, 2), (recipe, 2)])) == 2
+
+
+def test_ambiguous_text_has_short_review_note(recipe):
+    recipe.servings = 6
+    recipe.ingredients = [{"note": "2x400g cans tomatoes"}]
+    assert shopping_lines([(recipe, 4)]) == [
+        {"quantity": 0, "note": "2x400g cans tomatoes (review quantity: ×2/3)"}
+    ]
 
 
 def test_near_duplicates():
