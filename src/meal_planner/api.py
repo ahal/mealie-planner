@@ -9,7 +9,7 @@ from urllib.parse import quote
 import httpx
 
 from .config import Settings
-from .recipes import Recipe, from_mealie
+from .recipes import MEAL_ROLE_KEY, Recipe, from_mealie
 from .sources import fetch_public
 from .state import State
 
@@ -108,22 +108,51 @@ class Mealie:
         self.state.set("effect:" + key, {"status": "done", "id": str(existing["id"])})
         return existing
 
-    def save_meal(self, slot, recipe: Recipe, marker: str):
+    def remember_meal_role(self, recipe: Recipe):
+        """Fill missing metadata only; existing classifications (including manual edits) win."""
+        if recipe.meal_role is None:
+            return
+        raw = self.recipe(recipe.key)
+        current = from_mealie(raw)
+        if current.meal_role is not None:
+            if current.meal_role != recipe.meal_role:
+                raise ValueError("recipe classification changed since proposal")
+            return
+        extras = {**(raw.get("extras") or {}), MEAL_ROLE_KEY: recipe.meal_role}
+        path = "/api/recipes/" + quote(raw["slug"], safe="")
+        try:
+            self.request("PATCH", path, json={"extras": extras})
+        except TimeoutError:
+            raise
+        except RuntimeError:
+            # PATCH is idempotent, but confirm an ambiguous response instead of retrying.
+            if from_mealie(self.recipe(recipe.key)).meal_role != recipe.meal_role:
+                raise
+        if from_mealie(self.recipe(recipe.key)).meal_role != recipe.meal_role:
+            raise RuntimeError("recipe classification metadata was not confirmed by readback")
+
+    def save_meal(self, slot, recipe: Recipe, marker: str, *, companion_of=None):
         def find():
-            return next(
-                (
-                    p
-                    for p in self.plans(slot.date, slot.date)
-                    if p.get("entryType") == slot.meal_type
-                    and (
-                        marker in (p.get("text") or "")
-                        or p.get("recipeId")
-                        or p.get("title")
-                        or p.get("text")
-                    )
-                ),
-                None,
-            )
+            entries = [
+                p
+                for p in self.plans(slot.date, slot.date)
+                if p.get("entryType") == slot.meal_type
+                and (p.get("recipeId") or p.get("title") or p.get("text"))
+            ]
+            existing = next((p for p in entries if p.get("text") == marker), None)
+            if existing:
+                return existing
+            if companion_of is None:
+                return next(iter(entries), None)
+            # A companion is authorized only while its original main is still unchanged.
+            parent_marker = companion_of["text"]
+            if companion_of not in entries or any(
+                p.get("text") != parent_marker
+                and not (p.get("text") or "").startswith(parent_marker + ":side:")
+                for p in entries
+            ):
+                raise RuntimeError("calendar changed while adding sides; refusing to extend edited meal")
+            return None
 
         return self.write_once(
             marker,

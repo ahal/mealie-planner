@@ -31,9 +31,12 @@ def test_breakfast_category_rejected_for_dinner_even_if_model_selects_it(setting
         validate_choices(proposal, [slot], [recipe], {recipe.key: recipe.name}, 0)
     breakfast_slot = slot.model_copy(update={"meal_type": "breakfast"})
     proposal.meals[0].slot = breakfast_slot.key
-    assert validate_choices(
-        proposal, [breakfast_slot], [recipe], {recipe.key: recipe.name}, 0
-    ) == {breakfast_slot.key: recipe}
+    assert (
+        validate_choices(proposal, [breakfast_slot], [recipe], {recipe.key: recipe.name}, 0)[
+            breakfast_slot.key
+        ].main
+        == recipe
+    )
 
 
 def test_resumed_proposal_rechecks_categories(settings, state):
@@ -164,3 +167,208 @@ def test_discovers_and_imports_configured_new_recipe(settings, state, monkeypatc
     Planner(settings, state, mealie, model).run(REFERENCE)
     assert len(mealie.entries) == 4
     assert sum(p["recipeId"] == "imported-1" for p in mealie.entries) == 1
+
+
+class ModelWithSides(FakeModel):
+    def review(self, recipes, history):
+        for recipe in recipes:
+            if recipe.name == "Grilled chicken":
+                recipe.meal_role = "main"
+            elif recipe.name == "Steamed broccoli":
+                recipe.meal_role = "side"
+        return super().review(recipes, history)
+
+    def choose(self, slots, recipes, families, history, required_new):
+        self.choose_calls += 1
+        mains = [r for r in recipes if r.meal_role != "side"]
+        sides = [r.key for r in recipes if r.meal_role == "side"]
+        return Proposal(
+            meals=[
+                Choice(slot=s.key, recipe_key=r.key, side_keys=sides if r.meal_role == "main" else [])
+                for s, r in zip(slots, mains)
+            ]
+        )
+
+
+def recipes_with_sides():
+    return [
+        raw_recipe(1, name="Grilled chicken"),
+        *[raw_recipe(i) for i in range(2, 5)],
+        raw_recipe(5, name="Steamed broccoli", totalTime="PT10M"),
+    ]
+
+
+def test_sides_preview_calendar_shopping_and_retry(settings, state):
+    mealie = FakeMealie(recipes=recipes_with_sides())
+    model = ModelWithSides()
+    planner = Planner(settings, state, mealie, model)
+    preview = planner.run(REFERENCE, preview=True)
+    assert [m["name"] for m in preview["meals"][:2]] == ["Grilled chicken", "Steamed broccoli"]
+    assert preview["shopping"][0]["quantity"] == 20
+    assert not mealie.writes
+    planner.run(REFERENCE)
+    assert len(mealie.entries) == 5
+    assert len([e for e in mealie.entries if e["date"] == "2026-12-07"]) == 2
+    assert {e["recipeScale"] for e in mealie.entries} == {2}
+    assert list(mealie.lines.values())[0]["quantity"] == 20
+    planner.run(REFERENCE)
+    assert len(mealie.entries) == 5
+    assert model.choose_calls == 2  # Preview and run; retry uses the persisted proposal.
+
+
+def test_resume_side_after_main_written(settings, state):
+    mealie = FakeMealie(recipes=recipes_with_sides())
+    planner = Planner(settings, state, mealie, ModelWithSides())
+    mealie.fail_after = 1
+    with pytest.raises(RuntimeError, match="injected"):
+        planner.run(REFERENCE)
+    assert len(mealie.entries) == 1
+    preview = planner.run(REFERENCE, preview=True)
+    assert len(preview["meals"]) == 5
+    assert preview["shopping"][0]["quantity"] == 20
+    mealie.fail_after = None
+    planner.run(REFERENCE)
+    assert len(mealie.entries) == 5
+    assert list(mealie.lines.values())[0]["quantity"] == 20
+
+
+def test_manual_main_replacement_prevents_resuming_side(settings, state):
+    mealie = FakeMealie(recipes=recipes_with_sides())
+    planner = Planner(settings, state, mealie, ModelWithSides())
+    mealie.fail_after = 1
+    with pytest.raises(RuntimeError, match="injected"):
+        planner.run(REFERENCE)
+    mealie.entries[0]["recipeId"] = raw_recipe(2)["id"]
+    mealie.fail_after = None
+    planner.run(REFERENCE)
+    assert len(mealie.entries) == 4
+    assert not any(e["recipeId"] == raw_recipe(5)["id"] for e in mealie.entries)
+
+
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("missing", "mains need sides"),
+        ("complete", "complete meals must not"),
+        ("side_main", "side recipe cannot"),
+        ("unknown", "unknown or excluded"),
+        ("duplicate", "duplicate components"),
+        ("time", "cooking-time"),
+        ("wrong_role", "invalid side"),
+        ("breakfast", "recipe category"),
+    ],
+)
+def test_invalid_side_proposals(settings, case, message):
+    slot = slots_for(settings, REFERENCE)[0]
+    main = from_mealie(raw_recipe(1)).model_copy(update={"meal_role": "main"})
+    side = from_mealie(raw_recipe(2, totalTime="PT10M")).model_copy(update={"meal_role": "side"})
+    side_keys = [side.key]
+    if case == "missing":
+        side_keys = []
+    elif case == "complete":
+        main.meal_role = "complete"
+    elif case == "side_main":
+        main.meal_role = "side"
+    elif case == "unknown":
+        side_keys = ["unknown"]
+    elif case == "duplicate":
+        side_keys = [side.key, side.key]
+    elif case == "time":
+        side.total_minutes = 11
+    elif case == "wrong_role":
+        side.meal_role = "complete"
+    elif case == "breakfast":
+        side.categories = ["Breakfast"]
+    proposal = Proposal(meals=[Choice(slot=slot.key, recipe_key=main.key, side_keys=side_keys)])
+    with pytest.raises(ValueError, match=message):
+        validate_choices(proposal, [slot], [main, side], {main.key: main.name, side.key: side.name}, 0)
+
+
+def test_discovers_sides_without_counting_them_as_new_mains(settings, state, monkeypatch):
+    recipes = recipes_with_sides()
+    source = from_mealie(recipes[-1]).model_copy(
+        update={"key": "url:https://example.com/broccoli", "source_url": "https://example.com/broccoli"}
+    )
+    mealie = FakeMealie(recipes=recipes[:-1])
+    model = ModelWithSides()
+    calls = []
+
+    def discover(count, history, seen, *, sides=False):
+        calls.append(sides)
+        return [source.source_url]
+
+    model.discover = discover
+    monkeypatch.setattr("meal_planner.planner.fetch_public", lambda *a: "source html")
+    monkeypatch.setattr("meal_planner.planner.source_recipe", lambda *a: source)
+    planner = Planner(settings, state, mealie, model)
+    result = planner.run(REFERENCE, preview=True)
+    assert calls == [True]
+    assert len(result["meals"]) == 5
+    assert result["meals"][1]["name"] == "Steamed broccoli"
+    assert not mealie.writes
+    planner.run(REFERENCE)
+    assert len(mealie.entries) == 5
+    assert mealie.entries[1]["recipeId"] == "imported-1"
+    assert list(mealie.lines.values())[0]["quantity"] == 20
+    planner.run(REFERENCE)
+    assert len(mealie.entries) == 5
+
+
+def test_side_only_candidates_cannot_fill_main_slots(settings, state):
+    mealie = FakeMealie(recipes=[raw_recipe(1, name="Steamed broccoli")])
+    with pytest.raises(ValueError, match="not enough eligible"):
+        Planner(settings, state, mealie, ModelWithSides()).run(REFERENCE)
+    assert not mealie.writes
+
+
+def test_changed_side_ingredients_block_resume(settings, state):
+    mealie = FakeMealie(recipes=recipes_with_sides())
+    planner = Planner(settings, state, mealie, ModelWithSides())
+    mealie.fail_after = 1
+    with pytest.raises(RuntimeError, match="injected"):
+        planner.run(REFERENCE)
+    mealie.data[raw_recipe(5)["id"]]["recipeIngredient"] = [{"note": "shrimp"}]
+    mealie.fail_after = None
+    with pytest.raises(ValueError, match="no longer satisfies"):
+        planner.run(REFERENCE)
+    assert len(mealie.entries) == 1
+
+
+def test_run_saves_roles_but_preview_does_not(settings, state):
+    mealie = FakeMealie(recipes=recipes_with_sides())
+    planner = Planner(settings, state, mealie, ModelWithSides())
+    planner.run(REFERENCE, preview=True)
+    assert all("extras" not in r for r in mealie.data.values())
+    planner.run(REFERENCE)
+    assert mealie.data[raw_recipe(1)["id"]]["extras"]["meal_planner_role"] == "main"
+    assert mealie.data[raw_recipe(5)["id"]]["extras"]["meal_planner_role"] == "side"
+
+
+def test_unclassified_keeps_standalone_behavior(settings, state):
+    # No role from metadata or review: the previous one-recipe-per-slot behavior is retained.
+    mealie = FakeMealie()
+    result = Planner(settings, state, mealie, FakeModel()).run(REFERENCE)
+    assert len(result["meals"]) == 4
+    assert all("extras" not in r for r in mealie.data.values())
+
+
+def test_manual_role_override_revalidated_on_resume(settings, state):
+    mealie = FakeMealie(recipes=recipes_with_sides())
+    planner = Planner(settings, state, mealie, ModelWithSides())
+    mealie.fail_after = 1
+    with pytest.raises(RuntimeError, match="injected"):
+        planner.run(REFERENCE)
+    mealie.data[raw_recipe(1)["id"]]["extras"]["meal_planner_role"] = "complete"
+    mealie.fail_after = None
+    # Keep the real review behavior of honoring metadata for this retry.
+    planner.model.review = FakeModel().review
+    with pytest.raises(ValueError, match="complete meals must not"):
+        planner.run(REFERENCE)
+    assert len(mealie.entries) == 1
+
+
+def test_side_recipe_can_fill_explicit_side_slot(settings):
+    slot = slots_for(settings, REFERENCE)[0].model_copy(update={"meal_type": "side"})
+    recipe = from_mealie(raw_recipe()).model_copy(update={"meal_role": "side"})
+    proposal = Proposal(meals=[Choice(slot=slot.key, recipe_key=recipe.key)])
+    assert validate_choices(proposal, [slot], [recipe], {recipe.key: recipe.name}, 0)[slot.key].main == recipe

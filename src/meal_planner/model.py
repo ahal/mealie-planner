@@ -18,6 +18,7 @@ class Review(Strict):
     inspected_ingredients: list[str]
     dish_family: str
     reason: str
+    meal_role: Literal["complete", "main", "side"] | None
 
 
 class Reviews(Strict):
@@ -27,6 +28,7 @@ class Reviews(Strict):
 class Choice(Strict):
     slot: str
     recipe_key: str
+    side_keys: list[str] = Field(default_factory=list, max_length=2)
 
 
 class Proposal(Strict):
@@ -130,7 +132,14 @@ class Model:
                 "ingredient string exactly and in order in inspected_ingredients. Return uncertain if any "
                 "ingredient's composition cannot be established. Give each dish a short canonical dish_family "
                 "(e.g. chicken quesadilla), shared by close variants. Recent dishes are also provided; reject "
-                "near-duplicates of them. Cooking time/recency checks are also enforced by the application.",
+                "near-duplicates of them. A provided meal_role is authoritative metadata: do not reclassify it; "
+                "return null for that field. Only classify candidates whose meal_role is null, from the actual "
+                "ingredients and instructions: "
+                "complete for a self-contained meal (e.g. a loaded bowl, substantial casserole or stir fry "
+                "including rice/noodles); main for a main needing accompaniments (e.g. plain grilled chicken, "
+                "fish or curry without rice); side for accompaniments such as rice, vegetables or side salad. "
+                "Do not assume serving suggestions are included unless their ingredients and preparation are "
+                "present. Cooking time/recency checks are also enforced by the application.",
                 {
                     "requirements": self.settings.requirements.model_dump(),
                     "household": self.settings.household,
@@ -140,6 +149,7 @@ class Model:
                             "key": r.key,
                             "name": r.name,
                             "categories": r.categories,
+                            "meal_role": r.meal_role,
                             "ingredients": r.ingredient_texts(),
                             "instructions": r.instructions,
                             "total_minutes": r.total_minutes,
@@ -161,14 +171,21 @@ class Model:
                 ):
                     raise RuntimeError("candidate review omitted ingredients or dish identity")
                 if review.verdict == "eligible":
+                    if recipe.meal_role is None:
+                        recipe.meal_role = review.meal_role
                     results[recipe.key] = review.dish_family
         return results
 
-    def discover(self, count, history, seen):
+    def discover(self, count, history, seen, *, sides=False):
         return self.ask(
             "Search the web for real, individual published recipes fitting the requirements. Return source "
             "page URLs only, with structured Recipe data, servings, total time and a food photo. Do not "
-            "return recipe roundups. Avoid previously tried URLs and recent dishes.",
+            "return recipe roundups. Avoid previously tried URLs and recent dishes. "
+            + (
+                "Find simple, quick side dishes: vegetables, salads and grains to accompany mains."
+                if sides
+                else "Find complete meals or mains suitable for the configured meal types."
+            ),
             {
                 "count": count,
                 "requirements": self.settings.requirements.model_dump(),
@@ -184,8 +201,15 @@ class Model:
     def choose(self, slots, recipes, families, history, required_new):
         return self.ask(
             "Fill every provided slot exactly once using only the eligible recipe keys. Respect the per-slot "
-            "time limit and avoid duplicate dish families, recent dishes and near-duplicate recipes. "
-            "Use exactly required_new new recipes (key starts url:); use saved recipes for remaining slots. "
+            "time limit using the SUM of main and side recipe times (do not assume parallel cooking), "
+            "and avoid duplicate main dish families, recent dishes and near-duplicate mains. "
+            "Use exactly required_new new MAIN recipes (key starts url:); use saved mains for remaining slots. "
+            "For meal_role main, select one or two complementary side_keys from eligible side recipes to "
+            "make a full meal, covering missing vegetables or starch as appropriate. For complete meals, "
+            "return empty side_keys. Unclassified recipes (meal_role null) retain standalone behavior: "
+            "return empty side_keys. Use a side as the primary recipe only for an explicit side slot. "
+            "Side recipes may repeat across slots "
+            "and new sides do not count toward required_new. Never invent accompaniments outside recipes. "
             "Never put recipes categorized as breakfast or brunch in dinner slots. "
             "Rank by household preferences, disliked ingredients and preferred cuisines. Return no extra slots.",
             {
@@ -201,6 +225,7 @@ class Model:
                         "total_minutes": r.total_minutes,
                         "categories": r.categories,
                         "dish_family": families[r.key],
+                        "meal_role": r.meal_role,
                         "ingredients": r.ingredient_texts(),
                     }
                     for r in recipes

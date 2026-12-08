@@ -5,7 +5,7 @@ import pytest
 
 from meal_planner.config import Settings
 from meal_planner.model import Choice, Proposal
-from meal_planner.recipes import from_mealie
+from meal_planner.recipes import MEAL_ROLE_KEY, from_mealie
 from meal_planner.state import State
 
 
@@ -91,9 +91,12 @@ class FakeMealie:
     def plans(self, start, end):
         return [deepcopy(p) for p in self.entries if str(start) <= p["date"] <= str(end)]
 
-    def save_meal(self, slot, recipe, marker):
-        if any(p["date"] == str(slot.date) and p["entryType"] == slot.meal_type for p in self.entries):
-            return
+    def save_meal(self, slot, recipe, marker, *, companion_of=None):
+        for p in self.entries:
+            if p.get("text") == marker:
+                return p
+            if companion_of is None and p["date"] == str(slot.date) and p["entryType"] == slot.meal_type:
+                return p
         if self.fail_after is not None and len(self.writes) >= self.fail_after:
             raise RuntimeError("injected failure")
         entry = {
@@ -106,6 +109,11 @@ class FakeMealie:
         }
         self.entries.append(entry)
         self.writes.append(entry)
+        return entry
+
+    def remember_meal_role(self, recipe):
+        if recipe.meal_role is not None:
+            self.data[recipe.key].setdefault("extras", {}).setdefault(MEAL_ROLE_KEY, recipe.meal_role)
 
     def list_for(self, name, marker):
         return {"id": "list-1"}
@@ -114,8 +122,24 @@ class FakeMealie:
         self.lines.setdefault(marker, deepcopy(line))
 
     def import_recipe(self, recipe):
-        result = recipe.model_copy(update={"key": "imported-1"})
-        self.data[result.key] = {**raw_recipe(), "id": result.key, "name": recipe.name}
+        existing = next((r for r in self.data.values() if r.get("orgURL") == recipe.source_url), None)
+        key = (
+            existing["id"]
+            if existing
+            else f"imported-{1 + sum(k.startswith('imported-') for k in self.data)}"
+        )
+        result = recipe.model_copy(update={"key": key})
+        self.data[result.key] = {
+            **raw_recipe(),
+            "id": result.key,
+            "name": recipe.name,
+            "orgURL": recipe.source_url,
+            "recipeServings": recipe.servings,
+            "totalTime": f"PT{recipe.total_minutes:g}M",
+            "recipeIngredient": deepcopy(recipe.ingredients),
+            "recipeInstructions": [{"text": t} for t in recipe.instructions],
+            "recipeCategory": [{"name": c} for c in recipe.categories],
+        }
         return result
 
 

@@ -61,8 +61,11 @@ def test_text_quantity_is_scaled(recipe):
         ("2–3 tablespoons oil", 0, "1 1/3–2 tbsp oil"),
         ("4 (6-ounce) cod fillets", 8 / 3, "(6-ounce) cod fillets"),
         ("salt and black pepper (to taste)", 0, "salt and black pepper (to taste)"),
-        ("Pasta or Italian rolls, for serving (optional)", 0,
-         "Pasta or Italian rolls, for serving (optional)"),
+        (
+            "Pasta or Italian rolls, for serving (optional)",
+            0,
+            "Pasta or Italian rolls, for serving (optional)",
+        ),
     ],
 )
 def test_text_groceries_scaled_to_four_of_six_servings(recipe, text, quantity, note):
@@ -122,3 +125,15 @@ def test_source_extracts_real_recipe():
     assert recipe.categories == ["Breakfast & Brunch"]
     with pytest.raises(ValueError):
         source_recipe("https://example.com/beans", "<html>No structured recipe</html>")
+
+
+@pytest.mark.parametrize("role", [None, "", "complete", "main", "side"])
+def test_meal_role_extra(role):
+    raw = raw_recipe(extras={"meal_planner_role": role})
+    assert from_mealie(raw).meal_role == (role or None)
+
+
+@pytest.mark.parametrize("role", ["mian", "MAIN", 1, ["main"]])
+def test_invalid_meal_role_extra_is_rejected(role):
+    with pytest.raises(ValueError, match="meal_planner_role"):
+        from_mealie(raw_recipe(extras={"meal_planner_role": role}))

@@ -45,6 +45,23 @@ validation. Examples are synthetic; keep your real configuration in your deploym
 - `shopping`: enable/disable, weekly or shared list, and list name. Pantry subtraction is manual;
   setting `subtract_pantry: true` is rejected rather than silently ignored.
 
+The planner reads a single recipe Extra named `meal_planner_role`, with values `complete`, `main`,
+or `side`. Set or edit this value in Mealie's recipe Extras to override classification. Existing
+values are authoritative: Python uses them and the model cannot replace them. For recipes without
+this metadata, the model classifies the actual ingredients and instructions; if it leaves the role
+unclassified, the recipe keeps the previous standalone behavior. A real run saves missing roles for
+selected recipes, including newly imported sides, without changing unrelated extras. Preview never
+saves metadata. Clear the value to allow classification again. Invalid nonempty values are rejected.
+The planner still reviews ingredients on every run; only the role decision is reused.
+
+Complete meals stand alone; other mains get one or two complementary side recipes. Each component is a separate
+Mealie calendar entry in the same meal slot, scaled to the configured servings and included in
+shopping quantities. Sides obey the same ingredient and history checks as mains. Cooking times
+are added together against the slot limit, conservatively allowing no parallel cooking. The desired
+new recipe count applies to mains; new sides can be discovered and imported separately. Simple
+sides may repeat within the planned week. Existing calendar meals are preserved, so this applies
+to newly planned meals rather than retrofitting meals already on the calendar.
+
 Hard requirements are never relaxed. Preferences rank otherwise eligible recipes. If saved
 recipes are insufficient, the planner discovers additional new recipes. A failed or incomplete
 proposal leaves the calendar unchanged; imports may remain if a later import fails.

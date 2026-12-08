@@ -7,10 +7,15 @@ from datetime import date
 from decimal import Decimal
 from difflib import SequenceMatcher
 from fractions import Fraction
+from typing import Literal
 
 from pydantic import Field
 
 from .config import Requirements, Strict
+
+MEAL_ROLE_KEY = "meal_planner_role"
+MEAL_ROLES = {"complete", "main", "side"}
+
 
 SHELLFISH = [
     "shellfish",
@@ -102,6 +107,7 @@ class Recipe(Strict):
     ingredients: list[dict]
     instructions: list[str]
     categories: list[str] = Field(default_factory=list)
+    meal_role: Literal["complete", "main", "side"] | None = None
     last_made: date | None = None
     schema_data: dict | None = None
 
@@ -138,6 +144,9 @@ def from_mealie(raw: dict) -> Recipe:
         )
         servings = float(m[1]) if m else 0
     made = raw.get("lastMade")
+    role = (raw.get("extras") or {}).get(MEAL_ROLE_KEY)
+    if role is not None and role != "" and (not isinstance(role, str) or role not in MEAL_ROLES):
+        raise ValueError(f"invalid {MEAL_ROLE_KEY}; expected complete, main or side")
     return Recipe(
         key=str(raw["id"]),
         slug=raw.get("slug", ""),
@@ -150,15 +159,14 @@ def from_mealie(raw: dict) -> Recipe:
         instructions=[i["text"] for i in raw.get("recipeInstructions", []) if i.get("text")],
         categories=[c["name"] for c in raw.get("recipeCategory") or [] if c.get("name")],
         last_made=date.fromisoformat(made[:10]) if made else None,
+        meal_role=role or None,
     )
 
 
 def suitable_for_meal(recipe: Recipe, meal_type: str) -> bool:
     if meal_type == "dinner":
         return not any(
-            contains(category, term)
-            for category in recipe.categories
-            for term in ("breakfast", "brunch")
+            contains(category, term) for category in recipe.categories for term in ("breakfast", "brunch")
         )
     return True
 
@@ -186,14 +194,25 @@ def exclusion_reason(recipe: Recipe, requirements: Requirements) -> str | None:
 
 
 _NUMBER = r"(?:\d+\s+\d+/\d+|\d+/\d+|\d+(?:\.\d+)?)"
-_AMOUNT = re.compile(
-    rf"^(?P<low>{_NUMBER})(?:\s*(?:to|[-–—])\s*(?P<high>{_NUMBER}))?\s+(?P<text>.+)$"
-)
+_AMOUNT = re.compile(rf"^(?P<low>{_NUMBER})(?:\s*(?:to|[-–—])\s*(?P<high>{_NUMBER}))?\s+(?P<text>.+)$")
 _UNITS = {
-    "tablespoon": "tbsp", "tablespoons": "tbsp", "tbsp": "tbsp", "tbsps": "tbsp",
-    "teaspoon": "tsp", "teaspoons": "tsp", "tsp": "tsp", "tsps": "tsp",
-    "cup": "cups", "cups": "cups", "ounce": "oz", "ounces": "oz", "oz": "oz",
-    "pound": "lb", "pounds": "lb", "lb": "lb", "lbs": "lb",
+    "tablespoon": "tbsp",
+    "tablespoons": "tbsp",
+    "tbsp": "tbsp",
+    "tbsps": "tbsp",
+    "teaspoon": "tsp",
+    "teaspoons": "tsp",
+    "tsp": "tsp",
+    "tsps": "tsp",
+    "cup": "cups",
+    "cups": "cups",
+    "ounce": "oz",
+    "ounces": "oz",
+    "oz": "oz",
+    "pound": "lb",
+    "pounds": "lb",
+    "lb": "lb",
+    "lbs": "lb",
 }
 
 

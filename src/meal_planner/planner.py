@@ -3,10 +3,10 @@ from __future__ import annotations
 import logging
 from datetime import date, timedelta
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from .api import identity
-from .config import Settings, Slot, slots_for
+from .config import Settings, Slot, Strict, slots_for
 from .recipes import (
     Recipe,
     exclusion_reason,
@@ -36,6 +36,42 @@ def occupied(entries, slots):
     }
 
 
+class PlannedMeal(Strict):
+    main: Recipe
+    sides: list[Recipe] = Field(default_factory=list, max_length=2)
+
+    def recipes(self):
+        return [self.main, *self.sides]
+
+
+def grouped(entries, slots):
+    return {
+        s.key: [
+            e
+            for e in entries
+            if s in entry_slots(e, [s]) and (e.get("recipeId") or e.get("title") or e.get("text"))
+        ]
+        for s in slots
+    }
+
+
+def validate_meal(meal, slot):
+    if any(not suitable_for_meal(r, slot.meal_type) for r in meal.recipes()):
+        raise ValueError("recipe category is unsuitable for slot meal type")
+    if meal.main.meal_role == "side" and slot.meal_type != "side":
+        raise ValueError("side recipe cannot fill a main slot")
+    if (meal.main.meal_role == "main") != bool(meal.sides):
+        raise ValueError("mains need sides; complete meals must not have sides")
+    if len(meal.sides) > 2 or any(r.meal_role != "side" for r in meal.sides):
+        raise ValueError("proposal selected an invalid side")
+    if any(
+        near_duplicate(a.name, b.name) for i, a in enumerate(meal.recipes()) for b in meal.recipes()[i + 1 :]
+    ) or len({r.key for r in meal.recipes()}) != len(meal.recipes()):
+        raise ValueError("proposal contains duplicate components")
+    if sum(r.total_minutes for r in meal.recipes()) > slot.max_total_minutes:
+        raise ValueError("proposal exceeded slot cooking-time limit")
+
+
 def validate_choices(proposal, slots, recipes, families, required_new):
     choices = proposal.meals
     if len(choices) != len(slots) or {c.slot for c in choices} != {s.key for s in slots}:
@@ -43,22 +79,21 @@ def validate_choices(proposal, slots, recipes, families, required_new):
     lookup = {r.key: r for r in recipes}
     selected, used_families = {}, set()
     for choice in choices:
-        if choice.recipe_key not in lookup:
+        if any(key not in lookup for key in [choice.recipe_key, *choice.side_keys]):
             raise ValueError("proposal selected an unknown or excluded recipe")
         recipe = lookup[choice.recipe_key]
+        meal = PlannedMeal(main=recipe, sides=[lookup[key] for key in choice.side_keys])
         slot = next(s for s in slots if s.key == choice.slot)
-        if not suitable_for_meal(recipe, slot.meal_type):
-            raise ValueError("recipe category is unsuitable for slot meal type")
+        validate_meal(meal, slot)
         family = normalized(families[recipe.key])
-        if recipe.total_minutes > slot.max_total_minutes:
-            raise ValueError("proposal exceeded slot cooking-time limit")
         if family in used_families or any(
-            recipe.key == r.key or near_duplicate(recipe.name, r.name) for r in selected.values()
+            recipe.key == r.key or near_duplicate(recipe.name, r.name)
+            for r in (m.main for m in selected.values())
         ):
             raise ValueError("proposal contains duplicate or near-duplicate meals")
-        selected[choice.slot] = recipe
+        selected[choice.slot] = meal
         used_families.add(family)
-    if sum(r.is_new for r in selected.values()) != required_new:
+    if sum(r.is_new for r in (m.main for m in selected.values())) != required_new:
         raise ValueError("proposal did not honor new-recipe count")
     return selected
 
@@ -83,7 +118,7 @@ class Planner:
                     self.state.event(run_id, "failed", error=str(exc), usage=self.model.usage)
                 raise
 
-    def _history(self, slots):
+    def _history(self, slots, ignore_prefix=None):
         since = min(s.date for s in slots) - timedelta(days=self.settings.requirements.avoid_repeats_days)
         ids, names = set(), []
         if (
@@ -91,6 +126,8 @@ class Planner:
             and self.settings.requirements.avoid_repeats_days
         ):
             for entry in self.mealie.plans(since, max(s.date for s in slots)):
+                if ignore_prefix and (entry.get("text") or "").startswith(ignore_prefix):
+                    continue
                 if entry.get("recipeId"):
                     ids.add(entry["recipeId"])
                     raw = entry.get("recipe") or self.mealie.recipe(entry["recipeId"])
@@ -98,16 +135,33 @@ class Planner:
                         names.append(raw["name"])
         return since, ids, names
 
+    def _matches(self, entry, recipe, slot):
+        if not entry.get("recipeId"):
+            return False
+        if recipe.is_new:
+            actual = from_mealie(self.mealie.recipe(entry["recipeId"]))
+            if actual.source_url != recipe.source_url or actual.name != recipe.name:
+                return False
+        elif entry["recipeId"] != recipe.key:
+            return False
+        return float(entry.get("recipeScale", 1)) == slot.servings / recipe.servings
+
     def _run(self, slots, run_id, preview):
         settings = self.settings
         start, end = min(s.date for s in slots), max(s.date for s in slots)
-        current = occupied(self.mealie.plans(start, end), slots)
+        entries = self.mealie.plans(start, end)
+        groups = grouped(entries, slots)
+        current = occupied(entries, slots)
+        prefix = "meal-planner:" + run_id + ":"
         open_slots = [s for s in slots if s.key not in current]
         cached = self.state.get("proposal:" + run_id)
         selected = {}
         if cached:
             # Persisted source data permits recovery after import/calendar write failures.
-            selected = {key: Recipe.model_validate(value) for key, value in cached.items()}
+            selected = {
+                key: PlannedMeal.model_validate(value if "main" in value else {"main": value})
+                for key, value in cached.items()
+            }
         elif open_slots:
             since, history_ids, history_names = self._history(slots)
             recipes = []
@@ -135,18 +189,32 @@ class Planner:
                     continue
                 recipes.append(recipe)
             # Occupied meals also constrain variety even when calendar history is disabled.
-            for entry in current.values():
+            for entry in entries:
                 if entry.get("recipeId"):
                     history_names.append(self.mealie.recipe(entry["recipeId"])["name"])
             recipes = [r for r in recipes if not any(near_duplicate(r.name, n) for n in history_names)]
             families = self.model.review(recipes, history_names)
             recipes = [r for r in recipes if r.key in families]
+
+            def primary_candidate(recipe):
+                return recipe.meal_role != "side" or any(s.meal_type == "side" for s in open_slots)
+
             required_new = min(settings.requirements.new_recipes_per_week, len(open_slots))
-            required_new = max(required_new, len(open_slots) - len(recipes))
+            required_new = max(required_new, len(open_slots) - sum(primary_candidate(r) for r in recipes))
             seen = []
-            if required_new:
+
+            def needs_sides():
+                return any(r.meal_role == "main" for r in recipes) and not any(
+                    r.meal_role == "side" for r in recipes
+                )
+
+            if required_new or needs_sides():
                 while len(seen) < settings.runtime.max_discovery_urls:
-                    urls = self.model.discover(max(required_new * 2, 3), history_names, seen)
+                    new_mains = sum(r.is_new and primary_candidate(r) for r in recipes)
+                    if new_mains >= required_new and needs_sides():
+                        urls = self.model.discover(3, history_names, seen, sides=True)
+                    else:
+                        urls = self.model.discover(max(required_new * 2, 3), history_names, seen)
                     fresh = [u for u in dict.fromkeys(urls) if u not in seen]
                     if not fresh:
                         break
@@ -176,9 +244,13 @@ class Planner:
                             log.info("source unavailable: %s", type(exc).__name__)
                     families.update(self.model.review(new, history_names))
                     recipes.extend(r for r in new if r.key in families)
-                    if sum(r.is_new for r in recipes) >= required_new:
+                    if (
+                        sum(r.is_new and primary_candidate(r) for r in recipes) >= required_new
+                        and not needs_sides()
+                    ):
                         break
-            if len(recipes) < len(open_slots) or sum(r.is_new for r in recipes) < required_new:
+            mains = [r for r in recipes if primary_candidate(r)]
+            if len(mains) < len(open_slots) or sum(r.is_new for r in mains) < required_new:
                 raise ValueError("not enough eligible recipes; constraints were not relaxed")
             error = None
             for _ in range(2):
@@ -195,88 +267,150 @@ class Planner:
                     "proposal:" + run_id, {k: r.model_dump(mode="json") for k, r in selected.items()}
                 )
 
-        # Cached proposals are revalidated against changed configuration, recipe content and history.
-        if selected:
-            since, history_ids, history_names = self._history(slots)
-            for slot in open_slots:
-                if slot.key not in selected:
-                    # A human removed a previously occupied meal. A fresh future run can plan it;
-                    # do not silently expand an already approved/persisted proposal.
-                    raise ValueError("calendar changed since proposal; target slot has no persisted choice")
-                recipe = selected[slot.key]
-                if not recipe.is_new:
-                    recipe = from_mealie(self.mealie.recipe(recipe.key))
-                    selected[slot.key] = recipe
-                if (
-                    exclusion_reason(recipe, settings.requirements)
-                    or not suitable_for_meal(recipe, slot.meal_type)
-                    or recipe.total_minutes > slot.max_total_minutes
-                    or recipe.key in history_ids
-                    or any(near_duplicate(recipe.name, n) for n in history_names)
-                    or (
-                        "last_made" in settings.requirements.history_sources
-                        and recipe.last_made
-                        and settings.requirements.avoid_repeats_days
-                        and recipe.last_made >= since
-                    )
+        # Resume missing companions only while every existing component is still ours.
+        target_slots = list(open_slots)
+        if cached:
+            for slot in slots:
+                if slot.key not in current or slot.key not in selected:
+                    continue
+                meal = selected[slot.key]
+                marker = prefix + slot.key
+                expected = {marker: meal.main} | {marker + f":side:{i}": r for i, r in enumerate(meal.sides)}
+                present = {e.get("text"): e for e in groups[slot.key]}
+                if marker not in present or any(
+                    e.get("text") not in expected
+                    or e.get("title")
+                    or e.get("endDate") not in (None, e["date"])
+                    or not self._matches(e, expected[e["text"]], slot)
+                    for e in groups[slot.key]
                 ):
-                    raise ValueError("persisted proposal no longer satisfies requirements")
-            if cached and open_slots:
-                remaining = [selected[s.key] for s in open_slots]
-                reviewed = self.model.review(remaining, history_names)
-                if set(reviewed) != {r.key for r in remaining}:
+                    continue
+                if any(
+                    key not in present and (self.state.get("effect:" + key) or {}).get("status") != "done"
+                    for key in expected
+                    if key != marker
+                ):
+                    target_slots.append(slot)
+
+        # Revalidate every unwritten component, including companions on partially saved meals.
+        if selected and target_slots:
+            since, history_ids, history_names = self._history(slots, ignore_prefix=prefix)
+            remaining = {}
+            for slot in target_slots:
+                if slot.key not in selected:
+                    raise ValueError("calendar changed since proposal; target slot has no persisted choice")
+                meal = selected[slot.key]
+                refreshed = []
+                for recipe in meal.recipes():
+                    recipe = remaining.get(recipe.key, recipe)
+                    if recipe.key not in remaining and not recipe.is_new:
+                        actual_recipe = from_mealie(self.mealie.recipe(recipe.key))
+                        actual_recipe.meal_role = actual_recipe.meal_role or recipe.meal_role
+                        recipe = actual_recipe
+                    if (
+                        exclusion_reason(recipe, settings.requirements)
+                        or not suitable_for_meal(recipe, slot.meal_type)
+                        or recipe.key in history_ids
+                        or any(near_duplicate(recipe.name, n) for n in history_names)
+                        or (
+                            "last_made" in settings.requirements.history_sources
+                            and recipe.last_made
+                            and settings.requirements.avoid_repeats_days
+                            and recipe.last_made >= since
+                        )
+                    ):
+                        raise ValueError("persisted proposal no longer satisfies requirements")
+                    refreshed.append(recipe)
+                    remaining[recipe.key] = recipe
+                selected[slot.key] = PlannedMeal(main=refreshed[0], sides=refreshed[1:])
+            if cached:
+                reviewed = self.model.review(list(remaining.values()), history_names)
+                if set(reviewed) != set(remaining):
                     raise ValueError("resumed proposal failed current ingredient review")
-                if len({normalized(family) for family in reviewed.values()}) != len(remaining):
+                main_families = [normalized(reviewed[selected[s.key].main.key]) for s in target_slots]
+                if len(set(main_families)) != len(main_families):
                     raise ValueError("resumed proposal contains duplicate dish families")
+            for slot in target_slots:
+                validate_meal(selected[slot.key], slot)
 
         result = {"run_id": run_id, "preview": preview, "meals": [], "shopping_list_id": None}
         if preview:
             preview_meals = []
             for slot in slots:
-                entry = current.get(slot.key)
-                if entry and entry.get("recipeId"):
-                    r = from_mealie(self.mealie.recipe(entry["recipeId"]))
-                    servings = float(entry.get("recipeScale", 1)) * r.servings
-                elif slot.key in selected:
-                    r, servings = selected[slot.key], slot.servings
-                else:
-                    continue
-                result["meals"].append(
-                    {
-                        "slot": slot.key,
-                        "name": r.name,
-                        "servings": servings,
-                        "source_url": r.source_url,
-                        "preserved": bool(entry),
-                    }
-                )
-                preview_meals.append((r, servings))
+                components = []
+                for entry in groups[slot.key]:
+                    if entry.get("recipeId"):
+                        r = from_mealie(self.mealie.recipe(entry["recipeId"]))
+                        components.append((r, float(entry.get("recipeScale", 1)) * r.servings, True))
+                if slot in target_slots and slot.key in selected:
+                    marker = prefix + slot.key
+                    present = {e.get("text") for e in groups[slot.key]}
+                    for index, r in enumerate(selected[slot.key].recipes()):
+                        component_marker = marker if index == 0 else marker + f":side:{index - 1}"
+                        if (
+                            component_marker not in present
+                            and (self.state.get("effect:" + component_marker) or {}).get("status") != "done"
+                        ):
+                            components.append((r, slot.servings, False))
+                for index, (r, servings, preserved) in enumerate(components):
+                    result["meals"].append(
+                        {
+                            "slot": slot.key,
+                            "name": r.name,
+                            "servings": servings,
+                            "source_url": r.source_url,
+                            "preserved": preserved,
+                            "role": "main" if index == 0 else "side",
+                        }
+                    )
+                    preview_meals.append((r, servings))
             result["shopping"] = shopping_lines(preview_meals) if settings.shopping.enabled else []
             return result
 
-        for slot in open_slots:
-            recipe = selected[slot.key]
-            if recipe.is_new:
-                recipe = self.mealie.import_recipe(recipe)
-                if exclusion_reason(recipe, settings.requirements) or not suitable_for_meal(
-                    recipe, slot.meal_type
-                ):
-                    raise ValueError("imported recipe failed ingredient or meal-type validation")
-            self.mealie.save_meal(slot, recipe, "meal-planner:" + run_id + ":" + slot.key)
+        for slot in target_slots:
+            meal = selected[slot.key]
+            marker = prefix + slot.key
+            main_entry = None
+            for index, recipe in enumerate(meal.recipes()):
+                component_marker = marker if index == 0 else marker + f":side:{index - 1}"
+                role = recipe.meal_role
+                if recipe.is_new:
+                    recipe = self.mealie.import_recipe(recipe)
+                    if (
+                        exclusion_reason(recipe, settings.requirements)
+                        or not suitable_for_meal(recipe, slot.meal_type)
+                        or recipe.total_minutes != meal.recipes()[index].total_minutes
+                    ):
+                        raise ValueError("imported recipe failed ingredient or meal-type validation")
+                recipe.meal_role = role
+                self.mealie.remember_meal_role(recipe)
+                if index == 0:
+                    main_entry = self.mealie.save_meal(slot, recipe, component_marker)
+                    if (
+                        not main_entry
+                        or main_entry.get("text") != marker
+                        or main_entry.get("recipeId") != recipe.key
+                        or float(main_entry.get("recipeScale", 1)) != slot.servings / recipe.servings
+                        or main_entry.get("title")
+                    ):
+                        break
+                else:
+                    self.mealie.save_meal(slot, recipe, component_marker, companion_of=main_entry)
 
-        actual = occupied(self.mealie.plans(start, end), slots)
+        actual_entries = self.mealie.plans(start, end)
+        actual = occupied(actual_entries, slots)
         missing = [s.key for s in slots if s.key not in actual]
         if missing:
             raise RuntimeError("calendar readback missing slots: " + ", ".join(missing))
         grocery_meals = []
         for slot in slots:
-            entry = actual[slot.key]
-            result["meals"].append(
-                {"slot": slot.key, "recipe_id": entry.get("recipeId"), "preserved": slot.key in current}
-            )
-            if entry.get("recipeId"):
-                r = from_mealie(self.mealie.recipe(entry["recipeId"]))
-                grocery_meals.append((r, r.servings * float(entry.get("recipeScale", 1))))
+            for entry in grouped(actual_entries, [slot])[slot.key]:
+                result["meals"].append(
+                    {"slot": slot.key, "recipe_id": entry.get("recipeId"), "preserved": slot.key in current}
+                )
+                if entry.get("recipeId"):
+                    r = from_mealie(self.mealie.recipe(entry["recipeId"]))
+                    grocery_meals.append((r, r.servings * float(entry.get("recipeScale", 1))))
         if settings.shopping.enabled:
             name = settings.shopping.list_name
             if settings.shopping.separate_list_per_week:

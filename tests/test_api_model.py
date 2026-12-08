@@ -169,3 +169,126 @@ def test_deadline_not_swallowed_by_write_recovery(settings, state):
     with pytest.raises(TimeoutError):
         api.write_once("deadline", lambda: None, create)
     assert state.status()["effect:deadline"]["status"] == "pending"
+
+
+def test_side_write_recovers_timeout_and_preserves_deleted_side(settings, state, recipe):
+    slot = slots_for(settings, REFERENCE)[0]
+    parent = {
+        "id": 1,
+        "date": str(slot.date),
+        "entryType": slot.meal_type,
+        "recipeId": "main-id",
+        "recipeScale": 1,
+        "text": "planner-main",
+    }
+    entries, posts = [parent], []
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"items": entries})
+        payload = json.loads(request.content)
+        entries.append({**payload, "id": 2})
+        posts.append(payload)
+        raise httpx.ReadTimeout("lost side response")
+
+    api = make_api(settings, state, handler)
+    marker = "planner-main:side:0"
+    side = api.save_meal(slot, recipe, marker, companion_of=parent)
+    assert side["recipeId"] == recipe.key
+    assert side["recipeScale"] == 2
+    api.save_meal(slot, recipe, marker, companion_of=parent)
+    assert len(posts) == 1
+    entries.pop()
+    assert api.save_meal(slot, recipe, marker, companion_of=parent) is None
+    assert len(posts) == 1
+
+
+@pytest.mark.parametrize("change", ["replacement", "manual", "removed"])
+def test_side_write_refuses_changed_calendar(settings, state, recipe, change):
+    slot = slots_for(settings, REFERENCE)[0]
+    parent = {"id": 1, "entryType": slot.meal_type, "recipeId": "main-id", "text": "planner-main"}
+    entries = [dict(parent)]
+    if change == "replacement":
+        entries[0]["recipeId"] = "different-main"
+    elif change == "manual":
+        entries.append({"id": 2, "entryType": slot.meal_type, "title": "Manual"})
+    else:
+        entries = []
+    handler = Mock(return_value=httpx.Response(200, json={"items": entries}))
+    api = make_api(settings, state, handler)
+    with pytest.raises(RuntimeError, match="calendar changed"):
+        api.save_meal(slot, recipe, "planner-main:side:0", companion_of=parent)
+    assert all(call.args[0].method == "GET" for call in handler.call_args_list)
+
+
+@pytest.mark.parametrize("existing", [None, "complete", "main", "side"])
+def test_model_review_classifies_from_full_recipe(settings, recipe, existing):
+    recipe.meal_role = existing
+    payloads = []
+
+    def handler(request):
+        payloads.append(json.loads(request.content))
+        review = {
+            "key": recipe.key,
+            "verdict": "eligible",
+            "dish_family": "quesadilla",
+            "inspected_ingredients": recipe.ingredient_texts(),
+            "reason": "Needs an accompaniment",
+            "meal_role": "main",
+        }
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": json.dumps({"reviews": [review]})}],
+                    }
+                ],
+            },
+        )
+
+    model = Model(settings, httpx.Client(base_url="http://model/", transport=httpx.MockTransport(handler)))
+    assert model.review([recipe], []) == {recipe.key: "quesadilla"}
+    assert recipe.meal_role == (existing or "main")
+    candidate = json.loads(payloads[0]["input"])["candidates"][0]
+    assert candidate["meal_role"] == existing
+    assert candidate["ingredients"] == recipe.ingredient_texts()
+    assert candidate["instructions"] == recipe.instructions
+    assert "Do not assume serving suggestions are included" in payloads[0]["instructions"]
+
+
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_remember_role_merges_extras_and_recovers_timeout(settings, state, recipe, lost_response):
+    raw = raw_recipe(extras={"other": "keep this"})
+    patches = []
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=raw)
+        payload = json.loads(request.content)
+        patches.append(payload)
+        raw.update(payload)
+        if lost_response:
+            raise httpx.ReadTimeout("lost metadata response")
+        return httpx.Response(200, json=raw)
+
+    settings.requirements.history_sources = []
+    api = make_api(settings, state, handler)
+    recipe.meal_role = "main"
+    api.remember_meal_role(recipe)
+    api.remember_meal_role(recipe)
+    assert patches == [{"extras": {"other": "keep this", "meal_planner_role": "main"}}]
+
+
+def test_remember_role_preserves_manual_override(settings, state, recipe):
+    settings.requirements.history_sources = []
+    handler = Mock(
+        return_value=httpx.Response(200, json=raw_recipe(extras={"meal_planner_role": "complete"}))
+    )
+    api = make_api(settings, state, handler)
+    recipe.meal_role = "main"
+    with pytest.raises(ValueError, match="classification changed"):
+        api.remember_meal_role(recipe)
+    assert all(call.args[0].method == "GET" for call in handler.call_args_list)
