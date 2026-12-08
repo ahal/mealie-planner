@@ -125,7 +125,7 @@ Mount configuration read-only and persist `/data`. Logs go to stdout/stderr with
 Use provider billing controls as well. Selected recipe content and household preferences are
 sent to the model provider. Preview/run/status produce JSON for inspection.
 
-Tagging `v0.1.0` publishes `ghcr.io/<owner>/<repository>:0.1.0` through the included workflow.
+Tagging `v0.1.2` publishes `ghcr.io/<owner>/<repository>:0.1.2` through the included workflow.
 Keep the image version, household YAML, volume mappings and secret references in your infrastructure
 repository. Publishing images and deploying the stack are separate from local implementation.
 

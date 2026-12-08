@@ -1,6 +1,6 @@
 [project]
 name = "mealie-planner"
-version = "0.1.0"
+version = "0.1.2"
 description = "Configurable weekly meal planning for Mealie"
 license = "MPL-2.0"
 license-files = ["LICENSE"]
