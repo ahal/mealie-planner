@@ -137,3 +137,59 @@ def test_meal_role_extra(role):
 def test_invalid_meal_role_extra_is_rejected(role):
     with pytest.raises(ValueError, match="meal_planner_role"):
         from_mealie(raw_recipe(extras={"meal_planner_role": role}))
+
+
+@pytest.mark.parametrize("duration, expected", [("P0DT0H25M0S", 25), ("P1DT2H3M", 1563)])
+def test_source_day_durations(duration, expected):
+    assert (
+        source_recipe("https://example.com/beans", source_html(totalTime=duration)).total_minutes == expected
+    )
+
+
+def source_html(**changes):
+    data = {
+        "@type": "Recipe",
+        "name": "Beans",
+        "recipeYield": "4 servings",
+        "totalTime": "PT25M",
+        "image": "/beans.jpg",
+        "recipeIngredient": ["2 cans beans"],
+        "recipeInstructions": ["Heat beans"],
+        **changes,
+    }
+    return '<script type="application/ld+json">' + json.dumps(data) + "</script>"
+
+
+def test_source_uses_published_prep_and_cook_time():
+    recipe = source_recipe(
+        "https://example.com/beans", source_html(totalTime=None, prepTime="PT10M", cookTime="PT35M")
+    )
+    assert recipe.total_minutes == 45
+
+
+def test_source_missing_time_remains_rejected():
+    with pytest.raises(ValueError, match="no interpretable"):
+        source_recipe("https://example.com/beans", source_html(totalTime=None))
+
+
+@pytest.mark.parametrize("value", ["Serves: 4", "Servings 4", ["4", "4 servings"], 4])
+def test_source_accepts_explicit_serving_counts(value):
+    assert source_recipe("https://example.com/beans", source_html(recipeYield=value)).servings == 4
+
+
+@pytest.mark.parametrize("value", ["4-6 servings", "12 cookies", ["4", "6"], [], None])
+def test_source_never_guesses_ambiguous_servings(value):
+    with pytest.raises(ValueError, match="servings"):
+        source_recipe("https://example.com/beans", source_html(recipeYield=value))
+
+
+def test_duplicate_json_ld_is_one_recipe_but_distinct_recipes_remain_rejected():
+    html = source_html()
+    assert source_recipe("https://example.com/beans", html + html).name == "Beans"
+    with pytest.raises(ValueError, match="found 2"):
+        source_recipe("https://example.com/beans", html + source_html(name="Rice"))
+
+
+def test_saved_serving_label_and_day_duration():
+    recipe = from_mealie(raw_recipe(recipeServings=0, recipeYield="Serves 4", totalTime="P0DT0H45M0S"))
+    assert recipe.servings == 4 and recipe.total_minutes == 45

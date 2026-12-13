@@ -174,6 +174,8 @@ class Model:
                     if recipe.meal_role is None:
                         recipe.meal_role = review.meal_role
                     results[recipe.key] = review.dish_family
+                else:
+                    log.info("model rejected recipe %s (%s): %s", recipe.key, review.verdict, review.reason)
         return results
 
     def discover(self, count, history, seen, *, sides=False):
@@ -181,6 +183,10 @@ class Model:
             "Search the web for real, individual published recipes fitting the requirements. Return source "
             "page URLs only, with structured Recipe data, servings, total time and a food photo. Do not "
             "return recipe roundups. Avoid previously tried URLs and recent dishes. "
+            "Prefer sources from different publishers, especially after earlier URLs failed. "
+            "Cooking times are preferences: prefer the configured max_total_minutes, but return longer "
+            "recipes rather than no suitable recipes. Total time may be explicit or derived from "
+            "published prep and cook times. "
             + (
                 "Find simple, quick side dishes: vegetables, salads and grains to accompany mains."
                 if sides
@@ -200,9 +206,11 @@ class Model:
 
     def choose(self, slots, recipes, families, history, required_new):
         return self.ask(
-            "Fill every provided slot exactly once using only the eligible recipe keys. Respect the per-slot "
-            "time limit using the SUM of main and side recipe times (do not assume parallel cooking), "
-            "and avoid duplicate main dish families, recent dishes and near-duplicate mains. "
+            "Fill every provided slot exactly once using only the eligible recipe keys. "
+            "Treat max_total_minutes as a preferred cooking time, NOT a hard limit. Prefer meals near or "
+            "below that target using the SUM of main and side times (do not assume parallel cooking). "
+            "Use longer recipes when needed to fill slots; never return an empty or incomplete plan just "
+            "to meet the time target. Avoid duplicate main dish families, recent dishes and near-duplicate mains. "
             "Use exactly required_new new MAIN recipes (key starts url:); use saved mains for remaining slots. "
             "For meal_role main, select one or two complementary side_keys from eligible side recipes to "
             "make a full meal, covering missing vegetables or starch as appropriate. For complete meals, "

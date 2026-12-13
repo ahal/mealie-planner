@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import re
 import socket
 from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
 
-from .recipes import Recipe, minutes
+from .recipes import Recipe, minutes, servings
 
 
 def public_url(url: str):
@@ -77,20 +76,23 @@ def source_recipe(url: str, html: str) -> Recipe:
             )
         except (ValueError, TypeError):
             continue
-    if len(found) != 1:
-        raise ValueError("source must contain exactly one structured recipe")
-    data = found[0]
+    # Plugins can publish the same recipe in multiple JSON-LD scripts.
+    unique = {json.dumps(obj, sort_keys=True): obj for obj in found}
+    if len(unique) != 1:
+        raise ValueError(f"source must contain exactly one structured recipe; found {len(unique)}")
+    data = next(iter(unique.values()))
     image = data.get("image", "")
     image = image[0] if isinstance(image, list) and image else image
     image = image.get("url", "") if isinstance(image, dict) else image
     if not image:
         raise ValueError("source recipe has no photo")
-    yield_value = data.get("recipeYield", "")
-    if isinstance(yield_value, list):
-        yield_value = yield_value[0] if yield_value else ""
-    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:servings?|people|portions?)?\s*", str(yield_value), re.I)
-    if not match:
-        raise ValueError("source servings are ambiguous")
+    serving_count = servings(data.get("recipeYield"))
+    total = minutes(data.get("totalTime"))
+    if not total:
+        # Many publishers expose prep/cook durations without totalTime.
+        total = (minutes(data.get("prepTime")) or 0) + (minutes(data.get("cookTime")) or 0)
+    if not total:
+        raise ValueError("source recipe has no interpretable total, prep or cooking time")
     ingredients = data.get("recipeIngredient") or []
     if not ingredients or not all(isinstance(i, str) and i.strip() for i in ingredients):
         raise ValueError("missing source ingredients")
@@ -102,8 +104,8 @@ def source_recipe(url: str, html: str) -> Recipe:
         name=BeautifulSoup(data["name"], "html.parser").get_text(),
         source_url=url,
         image=urljoin(url, image),
-        servings=float(match[1]),
-        total_minutes=minutes(data.get("totalTime")) or 0,
+        servings=serving_count,
+        total_minutes=total,
         ingredients=[{"note": BeautifulSoup(i, "html.parser").get_text()} for i in ingredients],
         instructions=instructions(data.get("recipeInstructions")),
         categories=categories,

@@ -1,3 +1,4 @@
+import httpx
 import pytest
 from conftest import REFERENCE, FakeMealie, FakeModel, raw_recipe
 
@@ -62,8 +63,9 @@ def test_breakfast_discovery_cannot_fill_dinner(settings, state, monkeypatch):
     monkeypatch.setattr("meal_planner.planner.fetch_public", lambda *a: "source html")
     monkeypatch.setattr("meal_planner.planner.source_recipe", lambda *a: source)
     mealie = FakeMealie()
-    with pytest.raises(ValueError, match="not enough eligible"):
-        Planner(settings, state, mealie, model).run(REFERENCE)
+    result = Planner(settings, state, mealie, model).run(REFERENCE, preview=True)
+    assert len(result["meals"]) == 4
+    assert all(meal["name"] != source.name for meal in result["meals"])
     assert not mealie.writes
 
 
@@ -253,7 +255,6 @@ def test_manual_main_replacement_prevents_resuming_side(settings, state):
         ("side_main", "side recipe cannot"),
         ("unknown", "unknown or excluded"),
         ("duplicate", "duplicate components"),
-        ("time", "cooking-time"),
         ("wrong_role", "invalid side"),
         ("breakfast", "recipe category"),
     ],
@@ -273,8 +274,6 @@ def test_invalid_side_proposals(settings, case, message):
         side_keys = ["unknown"]
     elif case == "duplicate":
         side_keys = [side.key, side.key]
-    elif case == "time":
-        side.total_minutes = 11
     elif case == "wrong_role":
         side.meal_role = "complete"
     elif case == "breakfast":
@@ -372,3 +371,70 @@ def test_side_recipe_can_fill_explicit_side_slot(settings):
     recipe = from_mealie(raw_recipe()).model_copy(update={"meal_role": "side"})
     proposal = Proposal(meals=[Choice(slot=slot.key, recipe_key=recipe.key)])
     assert validate_choices(proposal, [slot], [recipe], {recipe.key: recipe.name}, 0)[slot.key].main == recipe
+
+
+def test_longer_saved_recipes_fill_week_without_relaxing_ingredients(settings, state):
+    recipes = [raw_recipe(i, totalTime="PT60M") for i in range(1, 6)]
+    recipes[0]["recipeIngredient"] = [{"note": "shrimp"}]
+    mealie = FakeMealie(recipes=recipes)
+    result = Planner(settings, state, mealie, FakeModel()).run(REFERENCE)
+    assert len(result["meals"]) == 4
+    assert recipes[0]["id"] not in {m["recipe_id"] for m in result["meals"]}
+
+
+def test_longer_main_and_side_combination_is_valid(settings):
+    slot = slots_for(settings, REFERENCE)[0]
+    main = from_mealie(raw_recipe(1, totalTime="PT40M")).model_copy(update={"meal_role": "main"})
+    side = from_mealie(raw_recipe(2, totalTime="PT20M")).model_copy(update={"meal_role": "side"})
+    proposal = Proposal(meals=[Choice(slot=slot.key, recipe_key=main.key, side_keys=[side.key])])
+    selected = validate_choices(proposal, [slot], [main, side], {main.key: main.name}, 0)
+    assert selected[slot.key].sides == [side]
+
+
+def test_discovery_fills_shortage_with_longer_recipes_after_failed_sources(
+    settings, state, monkeypatch, caplog
+):
+    sources = [
+        from_mealie(raw_recipe(i, totalTime="PT60M")).model_copy(
+            update={"key": f"url:https://example.com/new-{i}", "source_url": f"https://example.com/new-{i}"}
+        )
+        for i in (3, 4)
+    ]
+    model = FakeModel()
+    discoveries = iter([["https://example.com/bad"], [r.source_url for r in sources]])
+    model.discover = lambda *a: next(discoveries)
+    monkeypatch.setattr("meal_planner.planner.fetch_public", lambda *a: "source html")
+
+    def parse(url, html):
+        if url.endswith("/bad"):
+            raise ValueError("source recipe has no photo")
+        return next(r for r in sources if r.source_url == url)
+
+    monkeypatch.setattr("meal_planner.planner.source_recipe", parse)
+    mealie = FakeMealie(recipes=[raw_recipe(1), raw_recipe(2)])
+    with caplog.at_level("INFO"):
+        result = Planner(settings, state, mealie, model).run(REFERENCE)
+    assert len(result["meals"]) == 4
+    assert sum(m["recipe_id"].startswith("imported-") for m in result["meals"]) == 2
+    assert "https://example.com/bad" in caplog.text and "no photo" in caplog.text
+
+
+def test_failed_discovery_uses_saved_recipes_and_logs_http_detail(settings, state, monkeypatch, caplog):
+    settings.requirements.new_recipes_per_week = 1
+    settings.runtime.max_discovery_urls = 1
+    url = "https://example.com/blocked-recipe"
+    model = FakeModel()
+    model.discover = lambda *a: [url]
+
+    def fetch(*args):
+        response = httpx.Response(403, request=httpx.Request("GET", url))
+        response.raise_for_status()
+
+    monkeypatch.setattr("meal_planner.planner.fetch_public", fetch)
+    mealie = FakeMealie()
+    with caplog.at_level("INFO"):
+        result = Planner(settings, state, mealie, model).run(REFERENCE)
+    assert len(result["meals"]) == 4
+    assert url in caplog.text and "403" in caplog.text
+    assert "wanted 1" in caplog.text
+    assert all(not m["recipe_id"].startswith("imported-") for m in result["meals"])

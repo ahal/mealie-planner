@@ -68,8 +68,6 @@ def validate_meal(meal, slot):
         near_duplicate(a.name, b.name) for i, a in enumerate(meal.recipes()) for b in meal.recipes()[i + 1 :]
     ) or len({r.key for r in meal.recipes()}) != len(meal.recipes()):
         raise ValueError("proposal contains duplicate components")
-    if sum(r.total_minutes for r in meal.recipes()) > slot.max_total_minutes:
-        raise ValueError("proposal exceeded slot cooking-time limit")
 
 
 def validate_choices(proposal, slots, recipes, families, required_new):
@@ -170,12 +168,12 @@ class Planner:
                     break
                 try:
                     recipe = from_mealie(self.mealie.recipe(overview["id"]))
-                except (ValueError, ValidationError, KeyError, TypeError):
+                except (ValueError, ValidationError, KeyError, TypeError) as exc:
+                    log.info("skipped saved recipe %s: %s", overview["id"], exc)
                     continue
                 if (
                     recipe.key in history_ids
                     or exclusion_reason(recipe, settings.requirements)
-                    or recipe.total_minutes > max(s.max_total_minutes for s in open_slots)
                     or not any(suitable_for_meal(recipe, s.meal_type) for s in open_slots)
                 ):
                     continue
@@ -193,6 +191,8 @@ class Planner:
                 if entry.get("recipeId"):
                     history_names.append(self.mealie.recipe(entry["recipeId"])["name"])
             recipes = [r for r in recipes if not any(near_duplicate(r.name, n) for n in history_names)]
+            # Present quicker dishes first while retaining slower fallback candidates.
+            recipes.sort(key=lambda r: r.total_minutes)
             families = self.model.review(recipes, history_names)
             recipes = [r for r in recipes if r.key in families]
 
@@ -225,23 +225,26 @@ class Planner:
                             recipe = source_recipe(
                                 url, fetch_public(url, settings.runtime.request_timeout_seconds)
                             )
-                            if (
-                                not exclusion_reason(recipe, settings.requirements)
-                                and any(suitable_for_meal(recipe, s.meal_type) for s in open_slots)
-                                and recipe.total_minutes <= max(s.max_total_minutes for s in open_slots)
-                                and not any(near_duplicate(recipe.name, n) for n in history_names)
-                                and not any(
-                                    r.source_url.rstrip("/") == recipe.source_url.rstrip("/") for r in recipes
-                                )
+                            reason = exclusion_reason(recipe, settings.requirements)
+                            if not any(suitable_for_meal(recipe, s.meal_type) for s in open_slots):
+                                reason = reason or "unsuitable meal type"
+                            if any(near_duplicate(recipe.name, n) for n in history_names):
+                                reason = reason or "similar to a recent meal"
+                            if any(
+                                r.source_url.rstrip("/") == recipe.source_url.rstrip("/") for r in recipes
                             ):
+                                reason = reason or "duplicate source URL"
+                            if reason:
+                                log.info("skipped source %s: %s", url, reason)
+                            else:
                                 new.append(recipe)
                         except TimeoutError:
                             raise
                         except (ValueError, KeyError, TypeError, OSError) as exc:
-                            log.info("skipped source: %s", type(exc).__name__)
+                            log.info("skipped source %s: %s: %s", url, type(exc).__name__, exc)
                         except Exception as exc:
                             # Network/source failures consume a URL attempt, not a calendar slot.
-                            log.info("source unavailable: %s", type(exc).__name__)
+                            log.info("source unavailable %s: %s: %s", url, type(exc).__name__, exc)
                     families.update(self.model.review(new, history_names))
                     recipes.extend(r for r in new if r.key in families)
                     if (
@@ -250,8 +253,21 @@ class Planner:
                     ):
                         break
             mains = [r for r in recipes if primary_candidate(r)]
-            if len(mains) < len(open_slots) or sum(r.is_new for r in mains) < required_new:
-                raise ValueError("not enough eligible recipes; constraints were not relaxed")
+            available_new = sum(r.is_new for r in mains)
+            if available_new < required_new:
+                log.warning(
+                    "discovery tried %s URLs and found %s new mains (wanted %s); "
+                    "filling remaining slots from saved recipes where possible",
+                    len(seen),
+                    available_new,
+                    required_new,
+                )
+                required_new = available_new
+            if len(mains) < len(open_slots):
+                raise ValueError(
+                    f"not enough eligible recipes: {len(mains)} mains for {len(open_slots)} slots "
+                    f"after trying {len(seen)} source URLs; ingredient and history constraints were not relaxed"
+                )
             error = None
             for _ in range(2):
                 try:

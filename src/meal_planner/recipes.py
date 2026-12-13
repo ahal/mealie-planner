@@ -86,14 +86,37 @@ def minutes(value) -> float | None:
     if not value:
         return None
     text = str(value).strip().lower()
-    iso = re.fullmatch(r"pt(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?", text)
+    iso = re.fullmatch(
+        r"p(?:(\d+(?:\.\d+)?)d)?(?:t(?:(\d+(?:\.\d+)?)h)?"
+        r"(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?)?",
+        text,
+    )
     if iso and any(iso.groups()):
-        h, m, s = (float(x or 0) for x in iso.groups())
-        return h * 60 + m + s / 60
+        d, h, m, s = (float(x or 0) for x in iso.groups())
+        return d * 1440 + h * 60 + m + s / 60
     matches = re.findall(r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b", text)
     if matches:
         return sum(float(n) * (60 if unit.startswith("h") else 1) for n, unit in matches)
     return None
+
+
+def servings(value) -> float:
+    """Accept explicit serving counts, never infer servings from a yield in cups/pieces."""
+    if isinstance(value, list):
+        counts = {servings(item) for item in value}
+        if len(counts) != 1:
+            raise ValueError("source servings are ambiguous")
+        return counts.pop()
+    text = str(value or "").strip()
+    match = re.fullmatch(
+        r"(?:(?:serves|servings?|yield)\s*:?\s*)?(\d+(?:\.\d+)?)"
+        r"\s*(?:servings?|people|portions?)?",
+        text,
+        re.I,
+    )
+    if not match or float(match[1]) <= 0:
+        raise ValueError("source servings are ambiguous or missing")
+    return float(match[1])
 
 
 class Recipe(Strict):
@@ -135,14 +158,9 @@ def from_mealie(raw: dict) -> Recipe:
         prep = raw.get("prepTimeSeconds") or (minutes(raw.get("prepTime")) or 0) * 60
         cook = raw.get("performTimeSeconds") or (minutes(raw.get("performTime")) or 0) * 60
         total = (prep + cook) / 60
-    servings = raw.get("recipeServings") or raw.get("recipeYieldQuantity")
-    if not servings:
-        m = re.fullmatch(
-            r"\s*(\d+(?:\.\d+)?)\s*(?:servings?|people|portions?)?\s*",
-            str(raw.get("recipeYield") or ""),
-            re.I,
-        )
-        servings = float(m[1]) if m else 0
+    serving_count = servings(
+        raw.get("recipeServings") or raw.get("recipeYieldQuantity") or raw.get("recipeYield")
+    )
     made = raw.get("lastMade")
     role = (raw.get("extras") or {}).get(MEAL_ROLE_KEY)
     if role is not None and role != "" and (not isinstance(role, str) or role not in MEAL_ROLES):
@@ -153,7 +171,7 @@ def from_mealie(raw: dict) -> Recipe:
         name=raw["name"],
         source_url=raw.get("orgURL") or "",
         image=str(raw.get("image") or ""),
-        servings=servings or 0,
+        servings=serving_count,
         total_minutes=total or 0,
         ingredients=raw.get("recipeIngredient") or [],
         instructions=[i["text"] for i in raw.get("recipeInstructions", []) if i.get("text")],

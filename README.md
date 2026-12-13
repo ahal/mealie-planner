@@ -33,8 +33,8 @@ validation. Examples are synthetic; keep your real configuration in your deploym
   `catch_up_max_hours`. The first scheduler startup has no missed history to replay.
 - `planning.week_starts_on` and `week_offset`: choose the calendar week relative to the occurrence.
   A Sunday run with Monday week start and offset 1 plans the immediately following Monday.
-- `planning.meals`: any combination of Mealie meal types; each has weekdays, servings, time limit,
-  and optional weekday overrides. Existing range/week entries also occupy their covered slots.
+- `planning.meals`: any combination of Mealie meal types; each has weekdays, servings, a preferred
+  cooking time (`max_total_minutes`, a soft target), and optional weekday overrides. Existing range/week entries also occupy their covered slots.
   Weekdays accept lowercase full names or three-letter abbreviations (`mon`, `tue`, `wed`, `thu`,
   `fri`, `sat`, `sun`) in `days`, `week_starts_on`, and override keys. Forms can be mixed;
   duplicate weekdays, including aliases such as `wed` and `wednesday`, are rejected.
@@ -57,9 +57,11 @@ The planner still reviews ingredients on every run; only the role decision is re
 Complete meals stand alone; other mains get one or two complementary side recipes. Each component is a separate
 Mealie calendar entry in the same meal slot, scaled to the configured servings and included in
 shopping quantities. Sides obey the same ingredient and history checks as mains. Cooking times
-are added together against the slot limit, conservatively allowing no parallel cooking. The desired
-new recipe count applies to mains; new sides can be discovered and imported separately. Simple
-sides may repeat within the planned week. Existing calendar meals are preserved, so this applies
+are added together against the preferred slot time, conservatively allowing no parallel cooking.
+Longer meals remain eligible: filling the week takes priority over meeting the time target. The desired
+new recipe count applies to mains; new sides can be discovered and imported separately. If discovery
+exhausts its URL attempts without enough usable new recipes, saved recipes fill the remaining slots
+where possible and the planner logs a warning. Simple sides may repeat within the planned week. Existing calendar meals are preserved, so this applies
 to newly planned meals rather than retrofitting meals already on the calendar.
 
 Hard requirements are never relaxed. Preferences rank otherwise eligible recipes. If saved
@@ -74,7 +76,9 @@ recipes and models cannot establish product cross-contact or undisclosed product
 Continue checking actual products when cooking.
 
 Only published recipes with complete structured Recipe data, clear serving counts, explicit
-total time and a photo are eligible for discovery. Sources without that data are skipped.
+total time (or published prep/cook durations) and a photo are eligible for discovery. Sources without
+that data are skipped. ISO durations with day components, explicit serving labels, and duplicate
+copies of identical Recipe JSON-LD are supported. Failed URLs and parsing/HTTP errors are logged.
 New recipes use URL import with structured-data fallback, photo upload fallback, and readback
 verification of source, content, timings and servings. Shopping lists scale leading ingredient
 quantities, including fractions and ranges, even when imported ingredients remain text. Matching
